@@ -819,6 +819,7 @@ void hmm_engine_reset(void) {
         reset_ok = true;
         CRASH_PROTECT_END("nativeReset")
     }
+    if (reset_ok) hmm_user_dict_restore_long_phrases_if_needed();
     s_settings_ready = reset_ok && hmm_engine_refresh_settings_after_reset();
     HmmPinyinScheme scheme = hmm_engine_get_pinyin_scheme();
     s_key_correction_active =

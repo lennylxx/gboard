@@ -1155,6 +1155,12 @@ func testLearnedWordStore() {
             export: native.export, remove: native.remove, setCount: native.setCount,
             persist: { saves += 1; return true }))
         check("store loads learned words", (try? store.reload().get()) != nil)
+        check("store lists learned words with shortcuts enabled",
+              gboard_set_shortcuts_enabled(true) &&
+              (try? store.reload().get()) != nil &&
+              store.words.contains { $0.text == "侧试" } &&
+              gboard_set_shortcuts_enabled(false) &&
+              (try? store.reload().get()) != nil)
         guard let word = store.words.first(where: { $0.text == "侧试" }) else {
             check("store lists the learned phrase", false)
             return
@@ -1213,6 +1219,30 @@ func testLearnedWordStore() {
         check("import raises a lower count",
               (try? store.importText(higher).get()) == .init(updated: 1) &&
               store.words.first?.count == 60)
+
+        // Editor context sends input to the context decoder, which reads
+        // learned phrases of three or more syllables from their copy.
+        func contextRank(_ input: String, _ text: String) -> Int? {
+            let (session, delegate) = makeSession()
+            delegate.contextBeforeInput = "我喜欢"
+            for ch in input { _ = session.appendLetter(String(ch)) }
+            defer { session.cancel() }
+            return session.candidates.firstIndex(of: text)
+        }
+        let longPhrase = LearnedWord(dictionary: .pinyin, text: "柳得花",
+                                     tokens: ["liu", "de", "hua"],
+                                     languages: [.chinese, .chinese, .chinese],
+                                     count: 20, fullMatch: true)
+        let rankBeforeImport = contextRank("liudehua", "柳得花")
+        let longImport = try? store.importText(
+            LearnedWordStore.exportText([longPhrase])).get()
+        let rankAfterImport = contextRank("liudehua", "柳得花")
+        check("imported long phrase surfaces with editor context",
+              rankBeforeImport == nil && longImport == .init(added: 1) &&
+              rankAfterImport.map { $0 <= 1 } == true)
+        check("removing an imported long phrase hides it with editor context",
+              (try? store.remove([longPhrase.id]).get()) != nil &&
+              contextRank("liudehua", "柳得花") == nil)
         check("import rejects other files",
               store.importText("text\tonly\n") == .failure(.notWordList))
         func entry(_ fields: String) -> String {

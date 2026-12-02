@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <stdatomic.h>
+#include <time.h>
 
 // ── Static state ────────────────────────────────────────────────────────────
 
@@ -35,11 +36,36 @@ static UserDict s_dicts[] = {
 static const HmmUserDictNatives *s_natives = NULL;
 static bool  s_ready = false;
 static bool  s_pinyin_settings_valid = true;
+// Whether HMM_PINYIN_EXPORT_ACCESSOR matches the Pinyin accessor's scheme.
+// When it does not, exports use the Pinyin accessor itself.
+static bool  s_export_settings_valid;
 static atomic_bool s_decoder_refresh_pending = false;
 static char  s_user_data_dir[4096] = {0};
 static char  s_pack_dir[4096] = {0};
 
 #define COMPACT_TARGET 450000
+
+// The context decoder omits user_dict_3_3 so that context outranks heavily
+// learned short words. Learned Pinyin entries with at least
+// LONG_PHRASE_MIN_SYLLABLES Chinese syllables are copied into Gboard's
+// new-words dictionary, which only the context decoder reads. That decoder
+// also serves short input whenever editor context exists, so the cutoff
+// counts syllables rather than the letters that route input. The copy is
+// derived data: it is rebuilt from user_dict_3_3 at startup and after a
+// compacting save, and is never persisted, exported or counted.
+// Gboard never writes that dictionary. Its accessor here uses the Pinyin
+// accessor's settings, not the new-words accessor's, because reading strings
+// follow the configured token list: under Shuangpin, learned tokens are
+// Shuangpin codes, which the full-Pinyin token list cannot parse.
+#define LONG_PHRASE_DICT_TYPE 24
+#define LONG_PHRASE_MIN_SYLLABLES 3
+static jlong s_long_phrases;
+static bool clear_long_phrases(void);
+static bool rebuild_long_phrases(bool clear_first);
+static bool restore_long_phrases(void);
+// Resets to skip before retrying a failed restore; doubles per failure.
+static int s_long_phrase_retry_wait;
+static int s_long_phrase_retry_skipped;
 
 // AbstractHmmEngineFactory type 4: the shortcuts mutable dictionaries.
 // Like Gboard's sync, ASCII-only phrases go to the English dictionary.
@@ -80,27 +106,27 @@ static void build_path(char *out, size_t out_sz, const UserDict *dict,
     snprintf(out, out_sz, "%s/%s%s", s_user_data_dir, dict->filename, suffix);
 }
 
-// Enroll the setting scheme for the accessor name (required for data model)
-static void enroll_accessor_setting_scheme(const UserDict *dict) {
-    if (!g_enrollSettingScheme || !g_sm || !s_pack_dir[0]) return;
-    char mpath[4096];
-    snprintf(mpath, sizeof(mpath), "%s/%s", s_pack_dir, dict->scheme_file);
-    FILE *mfp = fopen(mpath, "rb");
-    if (!mfp) return;
-    fseek(mfp, 0, SEEK_END);
-    long msz = ftell(mfp);
-    fseek(mfp, 0, SEEK_SET);
-    uint8_t *mbuf = malloc((size_t)msz);
-    fread(mbuf, 1, (size_t)msz, mfp);
-    fclose(mfp);
+// Enrolls a pack setting scheme file under an accessor name.
+static bool enroll_setting_file(const char *scheme_file, const char *name) {
+    if (!g_enrollSettingScheme || !g_sm || !s_pack_dir[0]) return false;
+    size_t msz = 0;
+    uint8_t *mbuf = hmm_read_setting(s_pack_dir, scheme_file, &msz);
+    if (!mbuf) return false;
     jbyteArray mba = jni_NewByteArray(g_env, (jsize)msz);
     jni_SetByteArrayRegion(g_env, mba, 0, (jsize)msz, (jbyte*)mbuf);
     free(mbuf);
-    jstring macc = jni_NewStringUTF(g_env, dict->accessor_name);
+    jstring macc = jni_NewStringUTF(g_env, name);
     jstring mloc = jni_NewStringUTF(g_env, "");
+    volatile jboolean ok = JNI_FALSE;
     CRASH_PROTECT_BEGIN()
-    g_enrollSettingScheme(g_env, NULL, g_sm, macc, mloc, mba);
+    ok = g_enrollSettingScheme(g_env, NULL, g_sm, macc, mloc, mba);
     CRASH_PROTECT_END("enrollSettingScheme(accessor)")
+    return ok;
+}
+
+// Enroll the setting scheme for the accessor name (required for data model)
+static void enroll_accessor_setting_scheme(const UserDict *dict) {
+    enroll_setting_file(dict->scheme_file, dict->accessor_name);
 }
 
 static bool enroll_dictionary_file(const UserDict *dict, const char *path) {
@@ -161,6 +187,42 @@ static UserDict *dictionary_for_types(const int *token_types, int token_count) {
     return ENGLISH_DICT;
 }
 
+// Counts Chinese syllables, which do not depend on the Pinyin scheme.
+static bool is_long_phrase(const UserDict *dict, const int *languages,
+                           int token_count) {
+    if (dict != PINYIN_DICT || !s_long_phrases) return false;
+    int syllables = 0;
+    for (int i = 0; i < token_count; ++i) {
+        if (languages[i] == HMM_LANGUAGE_CHINESE) syllables++;
+    }
+    return syllables >= LONG_PHRASE_MIN_SYLLABLES;
+}
+
+static void create_long_phrase_accessor(void) {
+    jstring name = jni_NewStringUTF(g_env, PINYIN_DICT->accessor_name);
+    jstring locale = jni_NewStringUTF(g_env, "");
+    jstring data = jni_NewStringUTF(g_env, HMM_LONG_PHRASE_DICT);
+    volatile jlong accessor = 0;
+    CRASH_PROTECT_BEGIN()
+    accessor = s_natives->createAccessor(g_env, NULL, g_factory, name,
+                                         locale, data);
+    CRASH_PROTECT_END("nativeCreateMutableDictionaryAccessor(long phrases)")
+    jni_release_string(name);
+    jni_release_string(locale);
+    jni_release_string(data);
+    s_long_phrases = accessor;
+    if (!accessor) LOGERR("long phrase dictionary accessor unavailable");
+}
+
+static void close_long_phrase_accessor(void) {
+    if (s_long_phrases && s_natives->closeAccessor) {
+        CRASH_PROTECT_BEGIN()
+        s_natives->closeAccessor(g_env, NULL, s_long_phrases);
+        CRASH_PROTECT_END("nativeClose(long phrases)")
+    }
+    s_long_phrases = 0;
+}
+
 static void shortcuts_path(char *out, size_t out_sz, const ShortcutDict *dict,
                            const char *suffix) {
     snprintf(out, out_sz, "%s/%s%s", s_user_data_dir, dict->filename, suffix);
@@ -209,6 +271,14 @@ bool hmm_user_dict_init(const char *user_data_dir, const char *pack_dir) {
     }
 
     for (int i = 0; i < DICT_COUNT; ++i) init_dictionary(&s_dicts[i]);
+    // Until the scheme is configured, the Pinyin accessor uses the pack
+    // setting, which has no shortcut tokens; export through the same one.
+    s_export_settings_valid = enroll_setting_file(PINYIN_DICT->scheme_file,
+                                                  HMM_PINYIN_EXPORT_ACCESSOR);
+    if (!s_export_settings_valid) {
+        LOGERR("Cannot enroll the learned entry export accessor settings");
+    }
+    if (PINYIN_DICT->accessor) create_long_phrase_accessor();
     for (int i = 0; i < SHORTCUT_DICT_COUNT; ++i) {
         enroll_shortcuts_file(&s_shortcut_dicts[i]);
     }
@@ -226,6 +296,8 @@ bool hmm_user_dict_init(const char *user_data_dir, const char *pack_dir) {
         return false;
     }
     s_ready = true;
+    // The copy was enrolled empty before the decoders exist.
+    rebuild_long_phrases(false);
     return true;
 }
 
@@ -236,6 +308,24 @@ bool hmm_user_dict_pinyin_settings_valid(void) {
     return s_pinyin_settings_valid;
 }
 
+// The long phrase copy is optional: when its accessor cannot follow new
+// settings or data, drop it and empty its data so the context decoder shows
+// no entries that can no longer be kept in sync. A later decoder reset or
+// successful configuration recreates and rebuilds it.
+static void disable_long_phrases(void) {
+    LOGERR("Disabling the long phrase dictionary until it can be rebuilt");
+    close_long_phrase_accessor();
+    jstring name = jni_NewStringUTF(g_env, HMM_LONG_PHRASE_DICT);
+    CRASH_PROTECT_BEGIN()
+    if (g_enrollEmptyMutableDict && g_dm) {
+        g_enrollEmptyMutableDict(g_env, NULL, g_dm, name,
+                                 (jint)LONG_PHRASE_DICT_TYPE, (jint)0);
+    }
+    CRASH_PROTECT_END("nativeEnrollEmptyMutableDict(disable long phrases)")
+    jni_release_string(name);
+    hmm_engine_mark_context_dirty();
+}
+
 static bool refresh_pinyin_accessor(void) {
     volatile bool refreshed = false;
     // Both decoder and accessor resolve to the same nativeRefreshData(J)V.
@@ -243,7 +333,25 @@ static bool refresh_pinyin_accessor(void) {
     g_refreshData(g_env, NULL, PINYIN_DICT->accessor);
     refreshed = true;
     CRASH_PROTECT_END("MutableDictionaryAccessor nativeRefreshData(pinyin scheme)")
+    if (refreshed && s_long_phrases) {
+        volatile bool copy_refreshed = false;
+        CRASH_PROTECT_BEGIN()
+        g_refreshData(g_env, NULL, s_long_phrases);
+        copy_refreshed = true;
+        CRASH_PROTECT_END("MutableDictionaryAccessor nativeRefreshData(long phrases)")
+        if (!copy_refreshed) disable_long_phrases();
+    }
     return refreshed;
+}
+
+// Exports are optional to input, so a failure only falls back to the
+// Pinyin accessor.
+static void enroll_export_settings(HmmPinyinScheme scheme) {
+    s_export_settings_valid =
+        hmm_enroll_pinyin_export_accessor_settings(s_pack_dir, scheme);
+    if (!s_export_settings_valid) {
+        LOGERR("Cannot enroll export accessor settings; exporting through the Pinyin accessor");
+    }
 }
 
 bool hmm_user_dict_configure_pinyin_accessor(HmmPinyinScheme scheme,
@@ -268,9 +376,12 @@ bool hmm_user_dict_configure_pinyin_accessor(HmmPinyinScheme scheme,
         if (!s_pinyin_settings_valid) {
             LOGERR("Cannot restore accessor settings; input and learning blocked until retry");
         }
+        enroll_export_settings(hmm_engine_get_pinyin_scheme());
         return false;
     }
     s_pinyin_settings_valid = true;
+    enroll_export_settings(scheme);
+    restore_long_phrases();
     return true;
 }
 
@@ -334,6 +445,15 @@ bool hmm_user_dict_learn(const char **tokens, const int *token_types,
         g_env, NULL, dict->accessor, token_array, type_array, jvalue, (jint)1,
         is_full_match ? (jboolean)JNI_TRUE : (jboolean)JNI_FALSE);
     CRASH_PROTECT_END("nativeAddCount")
+    if (result && is_long_phrase(dict, token_types, token_count)) {
+        CRASH_PROTECT_BEGIN()
+        if (!s_natives->addCount(
+                g_env, NULL, s_long_phrases, token_array, type_array, jvalue,
+                (jint)1, is_full_match ? (jboolean)JNI_TRUE : (jboolean)JNI_FALSE)) {
+            LOGERR("Cannot copy learned phrase to the long phrase dictionary");
+        }
+        CRASH_PROTECT_END("nativeAddCount(long phrases)")
+    }
     return (bool)result;
 }
 
@@ -359,11 +479,17 @@ bool hmm_user_dict_unlearn(const char **tokens, const int *token_types,
         return false;
     }
     jboolean result = JNI_FALSE;
+    jstring jvalue = jni_NewStringUTF(g_env, value);
     CRASH_PROTECT_BEGIN()
     result = s_natives->decreaseCount(
-        g_env, NULL, dict->accessor, token_array, type_array,
-        jni_NewStringUTF(g_env, value), (jint)1);
+        g_env, NULL, dict->accessor, token_array, type_array, jvalue, (jint)1);
     CRASH_PROTECT_END("nativeDecreaseCount")
+    if (result && is_long_phrase(dict, token_types, token_count)) {
+        CRASH_PROTECT_BEGIN()
+        s_natives->decreaseCount(g_env, NULL, s_long_phrases, token_array,
+                                 type_array, jvalue, (jint)1);
+        CRASH_PROTECT_END("nativeDecreaseCount(long phrases)")
+    }
     return (bool)result;
 }
 
@@ -456,25 +582,62 @@ static bool copy_exported_entry(HmmUserDictKind kind, const JniDictEntry *src,
     return true;
 }
 
-int hmm_user_dict_export_entries(HmmUserDictEntry **out) {
-    JNI_LOCAL_FRAME();
-    if (!out) return -1;
+// Opens user_dict_3_3 through HMM_PINYIN_EXPORT_ACCESSOR, whose token
+// list omits the shortcut letters that make nativeExportAllEntries return
+// nothing. Returns 0 if unavailable; callers then use the live accessor.
+static jlong create_pinyin_export_accessor(void) {
+    jstring name = jni_NewStringUTF(g_env, HMM_PINYIN_EXPORT_ACCESSOR);
+    jstring locale = jni_NewStringUTF(g_env, "");
+    jstring data = jni_NewStringUTF(g_env, PINYIN_DICT->filename);
+    volatile jlong accessor = 0;
+    CRASH_PROTECT_BEGIN()
+    accessor = s_natives->createAccessor(g_env, NULL, g_factory, name,
+                                         locale, data);
+    CRASH_PROTECT_END("nativeCreateMutableDictionaryAccessor(export)")
+    jni_release_string(name);
+    jni_release_string(locale);
+    jni_release_string(data);
+    return accessor;
+}
+
+// Exports the dictionaries from `first` to `last` (inclusive). `records`,
+// when given, receives the number of native records, including the
+// zero-count removal records that are skipped.
+static int export_dictionaries(int first, int last, HmmUserDictEntry **out,
+                               int *records) {
     *out = NULL;
+    if (records) *records = 0;
     if (!s_ready || !s_natives->exportAllEntries) return -1;
 
     HmmUserDictEntry *entries = NULL;
     int count = 0, capacity = 0;
-    for (int i = 0; i < DICT_COUNT; ++i) {
+    for (int i = first; i <= last; ++i) {
         if (!s_dicts[i].accessor) continue;
+        // Setters return early when nothing changed, so retry a failed
+        // export settings enrollment here.
+        if (&s_dicts[i] == PINYIN_DICT && !s_export_settings_valid) {
+            enroll_export_settings(hmm_engine_get_pinyin_scheme());
+        }
+        jlong export_accessor =
+            &s_dicts[i] == PINYIN_DICT && s_export_settings_valid
+            ? create_pinyin_export_accessor() : 0;
         jobject volatile exported = NULL;
         CRASH_PROTECT_BEGIN()
-        exported = s_natives->exportAllEntries(g_env, NULL, s_dicts[i].accessor);
+        exported = s_natives->exportAllEntries(
+            g_env, NULL,
+            export_accessor ? export_accessor : s_dicts[i].accessor);
         CRASH_PROTECT_END("nativeExportAllEntries")
+        if (export_accessor && s_natives->closeAccessor) {
+            CRASH_PROTECT_BEGIN()
+            s_natives->closeAccessor(g_env, NULL, export_accessor);
+            CRASH_PROTECT_END("nativeClose(export)")
+        }
         if (!exported) {
             hmm_user_dict_free_entries(entries, count);
             return -1;
         }
         jsize length = jni_GetArrayLength(g_env, exported);
+        if (records) *records += (int)length;
         bool copied = true;
         for (jsize j = 0; j < length && copied; ++j) {
             JniDictEntry src;
@@ -509,6 +672,12 @@ int hmm_user_dict_export_entries(HmmUserDictEntry **out) {
     return count;
 }
 
+int hmm_user_dict_export_entries(HmmUserDictEntry **out) {
+    JNI_LOCAL_FRAME();
+    if (!out) return -1;
+    return export_dictionaries(0, DICT_COUNT - 1, out, NULL);
+}
+
 static bool entry_arrays(const HmmUserDictEntry *entry, jobject *token_array,
                          jintArray *type_array) {
     if (build_token_arrays((const char **)entry->tokens, entry->languages,
@@ -532,14 +701,21 @@ bool hmm_user_dict_remove_entry(const HmmUserDictEntry *entry) {
     removed = s_natives->removeByTokenAndValue(
         g_env, NULL, s_dicts[entry->dictionary].accessor, tokens, types, value);
     CRASH_PROTECT_END("nativeRemoveByTokenAndValue")
+    if (removed && is_long_phrase(&s_dicts[entry->dictionary],
+                                  entry->languages, entry->token_count)) {
+        CRASH_PROTECT_BEGIN()
+        s_natives->removeByTokenAndValue(g_env, NULL, s_long_phrases, tokens,
+                                         types, value);
+        CRASH_PROTECT_END("nativeRemoveByTokenAndValue(long phrases)")
+    }
     jni_release_string_array(tokens);
     jni_release_array(types);
     jni_release_string(value);
     return (bool)removed;
 }
 
-static bool insert_entry(const HmmUserDictEntry *entry, int count,
-                         bool modified) {
+static bool insert_entry_into(jlong accessor, const HmmUserDictEntry *entry,
+                              int count, bool modified) {
     jobject tokens;
     jintArray languages;
     if (!entry_arrays(entry, &tokens, &languages)) return false;
@@ -548,8 +724,7 @@ static bool insert_entry(const HmmUserDictEntry *entry, int count,
     // The flags are Entry.e (modified) and is_full_match (Entry.f).
     CRASH_PROTECT_BEGIN()
     inserted = s_natives->insertOrUpdate(
-        g_env, NULL, s_dicts[entry->dictionary].accessor, tokens, languages,
-        value, (jint)count, modified ? JNI_TRUE : JNI_FALSE,
+        g_env, NULL, accessor, tokens, languages, value, (jint)count, modified ? JNI_TRUE : JNI_FALSE,
         entry->full_match ? JNI_TRUE : JNI_FALSE);
     CRASH_PROTECT_END("nativeInsertOrUpdate")
     jni_release_string_array(tokens);
@@ -558,23 +733,51 @@ static bool insert_entry(const HmmUserDictEntry *entry, int count,
     return (bool)inserted;
 }
 
+static bool insert_entry(const HmmUserDictEntry *entry, int count,
+                         bool modified) {
+    return insert_entry_into(s_dicts[entry->dictionary].accessor, entry,
+                             count, modified);
+}
+
+// InsertOrUpdate keeps an existing record, including a removal tombstone,
+// unless the new one has a better match type or a higher count, and still
+// reports success. A zero count with modified=false deletes the record
+// outright, so purging both match types first makes the new count apply.
+static bool set_exact_count(jlong accessor, const HmmUserDictEntry *entry,
+                            int count, bool full_match, bool *purged) {
+    HmmUserDictEntry target = *entry;
+    target.full_match = !full_match;
+    bool removed = insert_entry_into(accessor, &target, 0, false);
+    target.full_match = full_match;
+    removed = insert_entry_into(accessor, &target, 0, false) || removed;
+    if (purged) *purged = removed;
+    // Learning always marks entries modified (Entry.e).
+    return insert_entry_into(accessor, &target, count, true);
+}
+
+static void copy_long_phrase(const HmmUserDictEntry *entry, int count,
+                             bool full_match) {
+    if (!is_long_phrase(&s_dicts[entry->dictionary], entry->languages,
+                        entry->token_count)) {
+        return;
+    }
+    if (!set_exact_count(s_long_phrases, entry, count, full_match, NULL)) {
+        LOGERR("Cannot copy learned phrase to the long phrase dictionary");
+    }
+}
+
 bool hmm_user_dict_set_entry_count(const HmmUserDictEntry *entry, int count,
                                    bool full_match) {
     JNI_LOCAL_FRAME();
     if (count <= 0 || !learnable_entry(entry) || !s_natives->insertOrUpdate) {
         return false;
     }
-    // InsertOrUpdate keeps an existing record, including a removal
-    // tombstone, unless the new one has a better match type or a higher
-    // count, and still reports success. A zero count with modified=false
-    // deletes the record outright, so the new count always applies.
-    HmmUserDictEntry target = *entry;
-    target.full_match = !full_match;
-    bool purged = insert_entry(&target, 0, false);
-    target.full_match = full_match;
-    purged = insert_entry(&target, 0, false) || purged;
-    // Learning always marks entries modified (Entry.e).
-    if (insert_entry(&target, count, true)) return true;
+    bool purged = false;
+    if (set_exact_count(s_dicts[entry->dictionary].accessor, entry, count,
+                        full_match, &purged)) {
+        copy_long_phrase(entry, count, full_match);
+        return true;
+    }
     if (purged && entry->count > 0 && !insert_entry(entry, entry->count, true)) {
         LOGERR("Cannot restore learned entry after a failed count change");
     }
@@ -586,11 +789,16 @@ bool hmm_user_dict_set_entry_count(const HmmUserDictEntry *entry, int count,
 // Mirrors Gboard's candidate iterator (hbm): a candidate offers "remove
 // suggestion" only when its primary data source is a user dictionary and no
 // other source (e.g. the system dictionary) contributed to it.
+// The context decoder offers learned phrases from the long phrase copy,
+// which only holds entries of user_dict_3_3.
 // This check runs on every selection change, so reuse one name per file.
+#define LONG_PHRASE_SOURCE DICT_COUNT
 static jstring dictionary_filename_string(int index) {
-    static jstring names[DICT_COUNT];
+    static jstring names[DICT_COUNT + 1];
     if (!names[index]) {
-        names[index] = jni_NewStringUTF(g_env, s_dicts[index].filename);
+        names[index] = jni_NewStringUTF(
+            g_env, index == LONG_PHRASE_SOURCE
+                ? HMM_LONG_PHRASE_DICT : s_dicts[index].filename);
         jni_pin(names[index]);
     }
     return names[index];
@@ -612,8 +820,10 @@ bool hmm_user_dict_is_candidate_removable(int candidate_index) {
         s_natives->isCandidateFromSingleDataSource(
             g_env, NULL, g_engine, (jint)candidate_index)) {
         // Indices can change after nativeRefreshData, so look them up each time.
-        for (int i = 0; i < DICT_COUNT && !removable; ++i) {
-            if (!s_dicts[i].accessor) continue;
+        for (int i = 0; i <= LONG_PHRASE_SOURCE && !removable; ++i) {
+            if (i < DICT_COUNT ? !s_dicts[i].accessor : !s_long_phrases) {
+                continue;
+            }
             jint source = s_natives->getDataSourceIndex(
                 g_env, NULL, g_engine, dictionary_filename_string(i));
             removable = source >= 0 && source == primary;
@@ -654,6 +864,17 @@ bool hmm_user_dict_remove_candidate(int candidate_index) {
         CRASH_PROTECT_END("nativeRemoveByValue")
         jni_release_string(key);
     }
+    // The context decoder offers the copy, which may outlive its source
+    // entry, so remove it even when the user dictionaries had nothing.
+    if (s_long_phrases) {
+        jstring volatile key = jni_NewStringUTF(g_env, text);
+        CRASH_PROTECT_BEGIN()
+        if (s_natives->removeByValue(g_env, NULL, s_long_phrases, key)) {
+            removed = true;
+        }
+        CRASH_PROTECT_END("nativeRemoveByValue(long phrases)")
+        jni_release_string(key);
+    }
     jni_release_string(value);
     if (!removed) return false;
 
@@ -663,6 +884,56 @@ bool hmm_user_dict_remove_candidate(int candidate_index) {
         LOGERR("nativeDeleteCandidate failed for index %d", candidate_index);
     }
     CRASH_PROTECT_END("nativeDeleteCandidate")
+    return true;
+}
+
+// ── Long phrase copy ────────────────────────────────────────────────────────
+
+// Copies every long learned Pinyin entry into the long phrase dictionary,
+// emptying it first when `clear_first` is set. The native keeps one record
+// per reading and text (AddCount adds partial-match learning to a
+// full-match record, and InsertOrUpdate drops a partial match when a full
+// match exists), so each exported entry is copied as is. The copy is left
+// unchanged when the export fails or returns nothing from a non-empty
+// dictionary, as it did before exports avoided the shortcut tokens.
+static bool rebuild_long_phrases(bool clear_first) {
+    if (!s_long_phrases) return false;
+    struct timespec started, finished;
+    clock_gettime(CLOCK_MONOTONIC, &started);
+    HmmUserDictEntry *entries = NULL;
+    int records = 0;
+    int count = export_dictionaries(0, 0, &entries, &records);
+    volatile jint size = 0;
+    if (count == 0 && records == 0 && s_natives->getDictionarySize) {
+        CRASH_PROTECT_BEGIN()
+        size = s_natives->getDictionarySize(g_env, NULL, PINYIN_DICT->accessor);
+        CRASH_PROTECT_END("nativeGetDictionarySize(long phrases)")
+    }
+    if (count < 0 || (records == 0 && size > 0)) {
+        hmm_user_dict_free_entries(entries, count > 0 ? count : 0);
+        LOGERR("Cannot read learned entries for the long phrase dictionary");
+        return false;
+    }
+    if (clear_first && !clear_long_phrases()) {
+        hmm_user_dict_free_entries(entries, count);
+        return false;
+    }
+    int copied = 0;
+    for (int i = 0; i < count; ++i) {
+        if (is_long_phrase(PINYIN_DICT, entries[i].languages,
+                           entries[i].token_count) &&
+            insert_entry_into(s_long_phrases, &entries[i], entries[i].count,
+                              true)) {
+            copied++;
+        }
+    }
+    hmm_user_dict_free_entries(entries, count);
+    clock_gettime(CLOCK_MONOTONIC, &finished);
+    double elapsed_ms =
+        (double)(finished.tv_sec - started.tv_sec) * 1000.0 +
+        (double)(finished.tv_nsec - started.tv_nsec) / 1e6;
+    LOGERR("Copied %d of %d learned entries to the long phrase dictionary "
+           "in %.1f ms", copied, count, elapsed_ms);
     return true;
 }
 
@@ -749,8 +1020,10 @@ static bool persist_dictionary(const UserDict *dict) {
     return true;
 }
 
-bool hmm_user_dict_persist(void) {
-    JNI_LOCAL_FRAME();
+// Saving compacts the dictionary, which can drop entries whose copies
+// would otherwise stay in the long phrase dictionary, so the copy is
+// rebuilt after each save unless the engine is shutting down.
+static bool persist_all(bool rebuild_copy) {
     if (!s_ready || !s_user_data_dir[0] || !s_natives->persist) {
         return false;
     }
@@ -761,12 +1034,20 @@ bool hmm_user_dict_persist(void) {
         if (!s_dicts[i].accessor) continue;
         if (persist_dictionary(&s_dicts[i])) {
             any_enrolled = true;
+            if (rebuild_copy && &s_dicts[i] == PINYIN_DICT && s_long_phrases) {
+                rebuild_long_phrases(true);
+            }
         } else {
             ok = false;
         }
     }
     if (any_enrolled) atomic_store(&s_decoder_refresh_pending, true);
     return ok;
+}
+
+bool hmm_user_dict_persist(void) {
+    JNI_LOCAL_FRAME();
+    return persist_all(true);
 }
 
 bool hmm_user_dict_decoder_refresh_pending(void) {
@@ -808,6 +1089,68 @@ int hmm_user_dict_get_size(void) {
 }
 
 // ── Clear ───────────────────────────────────────────────────────────────────
+
+// Replaces the long phrase copy with an empty dictionary; the context
+// decoder adopts it on its next reset.
+static bool clear_long_phrases(void) {
+    volatile jboolean enrolled = JNI_FALSE;
+    volatile bool refreshed = false;
+    jstring name = jni_NewStringUTF(g_env, HMM_LONG_PHRASE_DICT);
+    CRASH_PROTECT_BEGIN()
+    if (g_enrollEmptyMutableDict && g_dm && s_natives->refreshData) {
+        enrolled = g_enrollEmptyMutableDict(g_env, NULL, g_dm, name,
+                                            (jint)LONG_PHRASE_DICT_TYPE, (jint)0);
+    }
+    CRASH_PROTECT_END("nativeEnrollEmptyMutableDict(long phrases)")
+    jni_release_string(name);
+    if (enrolled) {
+        CRASH_PROTECT_BEGIN()
+        s_natives->refreshData(g_env, NULL, s_long_phrases);
+        refreshed = true;
+        CRASH_PROTECT_END("MutableDictionaryAccessor nativeRefreshData(long phrases)")
+    }
+    // An accessor left on the old data would edit entries the context
+    // decoder no longer reads, and stale entries may remain visible.
+    if (!enrolled || !refreshed) {
+        disable_long_phrases();
+        return false;
+    }
+    hmm_engine_mark_context_dirty();
+    return true;
+}
+
+// Recreates a missing long phrase copy from user_dict_3_3. Retries after
+// failures back off so a crashing native call is not repeated on every
+// reset.
+static bool restore_long_phrases(void) {
+    if (s_long_phrases || !s_ready || !PINYIN_DICT->accessor ||
+        !s_pinyin_settings_valid) {
+        return true;
+    }
+    create_long_phrase_accessor();
+    if (s_long_phrases && rebuild_long_phrases(true)) {
+        s_long_phrase_retry_wait = 0;
+        s_long_phrase_retry_skipped = 0;
+        return true;
+    }
+    if (s_long_phrases) disable_long_phrases();
+    s_long_phrase_retry_wait = s_long_phrase_retry_wait
+        ? (s_long_phrase_retry_wait < 256 ? s_long_phrase_retry_wait * 2 : 256)
+        : 1;
+    s_long_phrase_retry_skipped = 0;
+    return false;
+}
+
+void hmm_user_dict_restore_long_phrases_if_needed(void) {
+    JNI_LOCAL_FRAME();
+    if (s_long_phrases || !s_ready) return;
+    // The first retry after a failure waits one reset.
+    if (s_long_phrase_retry_skipped < s_long_phrase_retry_wait - 1) {
+        s_long_phrase_retry_skipped++;
+        return;
+    }
+    restore_long_phrases();
+}
 
 // Deletes one user dictionary file; a missing file already counts as removed.
 static bool remove_dictionary_file(const UserDict *dict, const char *suffix) {
@@ -857,9 +1200,11 @@ bool hmm_user_dict_clear(void) {
         CRASH_PROTECT_END("nativeEnrollEmptyMutableDict(clear)")
         if (!cleared) all_cleared = false;
     }
+    if (s_long_phrases && !clear_long_phrases()) all_cleared = false;
 
     if (s_user_data_dir[0]) {
-        bool persisted = hmm_user_dict_persist();
+        // The copy was emptied above; there is nothing to rebuild.
+        bool persisted = persist_all(false);
         bool removed = remove_cleared_files();
         return all_cleared && persisted && removed;
     }
@@ -1095,7 +1440,10 @@ int hmm_user_dict_extract_tokens(int candidate_index,
 void hmm_user_dict_destroy(void) {
     JNI_LOCAL_FRAME();
     if (!s_ready) return;
-    if (s_user_data_dir[0]) hmm_user_dict_persist();
+    if (s_user_data_dir[0]) persist_all(false);
+    close_long_phrase_accessor();
+    s_long_phrase_retry_wait = 0;
+    s_long_phrase_retry_skipped = 0;
     for (int i = 0; i < DICT_COUNT; ++i) {
         if (s_natives->closeAccessor && s_dicts[i].accessor) {
             CRASH_PROTECT_BEGIN()
@@ -1107,6 +1455,7 @@ void hmm_user_dict_destroy(void) {
     s_natives = NULL;
     s_ready = false;
     s_pinyin_settings_valid = true;
+    s_export_settings_valid = false;
     atomic_store(&s_decoder_refresh_pending, false);
     s_user_data_dir[0] = '\0';
     s_pack_dir[0] = '\0';

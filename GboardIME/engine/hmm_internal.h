@@ -245,7 +245,13 @@ bool hmm_engine_refresh_settings_after_reset(void);
 // Refresh both decoders on their next reset after the shortcut
 // dictionaries were re-enrolled.
 void hmm_engine_mark_shortcuts_dirty(void);
+// Refresh the context decoder on its next reset after its long-phrase
+// dictionary was replaced.
+void hmm_engine_mark_context_dirty(void);
 void hmm_engine_set_external_context(bool has_context);
+// Gboard's new-words dictionary slot (AbstractHmmEngineFactory type 1),
+// mounted only on the context decoder to hold long learned phrases.
+#define HMM_LONG_PHRASE_DICT "system_optional_dict_3_3"
 // The decoder hmm_engine_prepare_input() selects for an input length.
 jlong hmm_engine_decoder_for_input_length(size_t input_length);
 // Letters passed to the last hmm_engine_prepare_input().
@@ -262,9 +268,20 @@ static inline void *hmm_sym(ElfHandle *h, const char *name) {
 void hmm_resolve_natives(void);
 const HmmUserDictNatives *hmm_get_user_dict_natives(void);
 bool hmm_enroll_all(const char *pack_dir);
+// Reads a pack setting file; returns NULL on any open or read failure.
+// Free the result.
+uint8_t *hmm_read_setting(const char *pack_dir, const char *filename,
+                          size_t *out_length);
 bool hmm_enroll_decoder_settings(const char *pack_dir, uint32_t fuzzy_groups,
                                  HmmPinyinScheme scheme, bool shortcuts,
                                  bool spelling_correction);
 bool hmm_enroll_pinyin_accessor_settings(const char *pack_dir,
                                          HmmPinyinScheme scheme,
                                          bool shortcuts);
+// nativeExportAllEntries returns no entries from an accessor whose token
+// list includes shortcuts_token_dictionary, so learned Pinyin entries are
+// exported through an accessor with the same scheme tokens but without the
+// shortcut letters. Learned entries never contain shortcut tokens.
+#define HMM_PINYIN_EXPORT_ACCESSOR "user_dictionary_accessor_for_export"
+bool hmm_enroll_pinyin_export_accessor_settings(const char *pack_dir,
+                                                HmmPinyinScheme scheme);

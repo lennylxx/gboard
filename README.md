@@ -291,6 +291,14 @@ Implementation details:
   and pure English words in `user_dict_3_3_english`, both under
   `~/Library/Application Support/GboardIME/`. Both are persisted every four
   hours by default (configurable in Settings) and on app teardown.
+- **Long learned phrases**: input of 12 or more letters, or any input with
+  editor context, uses a separate decoder without `user_dict_3_3`, so context
+  outranks heavily learned short words. Learned Chinese phrases of three or
+  more syllables are copied into Gboard's new-words dictionary
+  (`system_optional_dict_3_3`), which only that decoder reads, so they still
+  surface; learned one- and two-syllable words do not appear there. The copy
+  is rebuilt from `user_dict_3_3` at startup and after each save, and follows
+  learning, removal, edits, imports, and clearing.
 - **Correction alignment**: insert/delete marks use LCS; swap-aware marks use
   restricted Damerau-Levenshtein (DL/OSA).
 - **Liquid Glass**: on macOS 26 and later the candidate window uses

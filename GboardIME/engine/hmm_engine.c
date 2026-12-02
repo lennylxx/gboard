@@ -364,6 +364,10 @@ void hmm_engine_mark_shortcuts_dirty(void) {
     s_context_settings_dirty = true;
 }
 
+void hmm_engine_mark_context_dirty(void) {
+    s_context_settings_dirty = true;
+}
+
 static bool settings_pending(void) {
     return g_engine == s_context_engine
         ? s_context_settings_dirty : s_personalized_settings_dirty;
@@ -401,9 +405,15 @@ void hmm_engine_set_external_context(bool has_context) {
     s_has_external_context = has_context;
 }
 
+// Inputs of at least this many letters, or any input with editor context,
+// use the context decoder, which reads learned phrases only from the long
+// phrase dictionary.
+#define CONTEXT_DECODER_MIN_LETTERS 12
+
 jlong hmm_engine_decoder_for_input_length(size_t input_length) {
     bool prioritize_context =
-        s_has_external_context || input_length >= 12;
+        s_has_external_context ||
+        input_length >= CONTEXT_DECODER_MIN_LETTERS;
     return prioritize_context ? s_context_engine : s_personalized_engine;
 }
 
@@ -488,9 +498,24 @@ bool hmm_engine_refresh_user_dictionary(void) {
         LOGERR("User dictionary refresh blocked: configuration requires a successful retry");
         return false;
     }
-    CRASH_PROTECT_BEGIN()
-    g_refreshData(g_env, NULL, g_engine);
-    CRASH_PROTECT_END("HmmEngine nativeRefreshData")
+    // Both decoders read user_dict_3_3_english, and the personalized one
+    // also reads user_dict_3_3. Refreshing only the active decoder would
+    // leave the other bound to the replaced snapshot, hiding later learning.
+    const jlong engines[] = {s_personalized_engine, s_context_engine};
+    for (size_t i = 0; i < 2; ++i) {
+        if (!engines[i]) continue;
+        volatile bool refreshed = false;
+        CRASH_PROTECT_BEGIN()
+        g_refreshData(g_env, NULL, engines[i]);
+        refreshed = true;
+        CRASH_PROTECT_END("HmmEngine nativeRefreshData")
+        // A failed refresh is retried after the engine's next reset.
+        if (engines[i] == s_context_engine) {
+            s_context_settings_dirty = !refreshed;
+        } else {
+            s_personalized_settings_dirty = !refreshed;
+        }
+    }
     return true;
 }
 fn_GetTokenCandString g_getTokenCandString = NULL;

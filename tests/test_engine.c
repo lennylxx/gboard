@@ -100,13 +100,25 @@ static fn_EnrollSettingScheme s_real_enroll_setting;
 static bool s_fail_enrollment;
 static bool s_fail_accessor_enrollment;
 static bool s_fail_decoder_rollback;
+static bool s_fail_export_enrollment;
 static fn_RefreshData s_real_refresh_data;
 static int s_refresh_failures_remaining;
+static int s_refresh_successes_remaining;
+// Bit n fails refresh call n + 1 (counted by s_refresh_calls).
+static unsigned s_refresh_fail_bits;
 static int s_refresh_calls;
 
 static void fail_settings_refresh(JNIEnv *env, jclass cls, jlong handle) {
     s_refresh_calls++;
-    if (s_refresh_failures_remaining > 0) {
+    if (s_refresh_fail_bits) {
+        if (s_refresh_calls <= 32 &&
+            (s_refresh_fail_bits >> (s_refresh_calls - 1)) & 1) {
+            raise(SIGSEGV);
+            return;
+        }
+    } else if (s_refresh_successes_remaining > 0) {
+        s_refresh_successes_remaining--;
+    } else if (s_refresh_failures_remaining > 0) {
         s_refresh_failures_remaining--;
         raise(SIGSEGV);
         return;
@@ -116,6 +128,11 @@ static void fail_settings_refresh(JNIEnv *env, jclass cls, jlong handle) {
 
 static jboolean fail_context_setting(JNIEnv *env, jclass cls, jlong manager,
                                        jstring type, jstring locale, jbyteArray bytes) {
+    if (s_fail_export_enrollment &&
+        strcmp(jni_get_string(type), HMM_PINYIN_EXPORT_ACCESSOR) == 0) {
+        s_fail_export_enrollment = false;
+        return JNI_FALSE;
+    }
     if (s_fail_enrollment && strstr(jni_get_string(type), "-context")) {
         s_fail_enrollment = false;
         return JNI_FALSE;
@@ -393,8 +410,9 @@ static void test_shuangpin(void) {
     s_refresh_failures_remaining = 1;
     s_refresh_calls = 0;
     switched = hmm_engine_set_pinyin_scheme(HMM_PINYIN_SHUANGPIN_MS);
+    // The rollback refreshes the Pinyin and long phrase accessors.
     check("accessor rollback refreshes the restored settings after a crash",
-          !switched && s_refresh_calls == 2 &&
+          !switched && s_refresh_calls == 3 &&
           hmm_user_dict_pinyin_settings_valid());
     g_refreshData = s_real_refresh_data;
     count = get_candidates_bulk("nihc", cands, 50);
@@ -423,6 +441,19 @@ static void test_shuangpin(void) {
     check("retrying the current scheme repairs the accessor",
           hmm_engine_set_pinyin_scheme(HMM_PINYIN_SHUANGPIN_FLYPY) &&
           hmm_user_dict_pinyin_settings_valid());
+
+    // The Pinyin accessor refreshes first, then the long phrase copy's.
+    g_refreshData = fail_settings_refresh;
+    s_refresh_successes_remaining = 1;
+    s_refresh_failures_remaining = 1;
+    s_refresh_calls = 0;
+    switched = hmm_engine_set_pinyin_scheme(HMM_PINYIN_SHUANGPIN_MS);
+    g_refreshData = s_real_refresh_data;
+    check("long phrase accessor crash does not block a scheme change",
+          switched && s_refresh_calls == 2 &&
+          hmm_user_dict_pinyin_settings_valid());
+    check("scheme change after a long phrase accessor crash succeeds",
+          hmm_engine_set_pinyin_scheme(HMM_PINYIN_SHUANGPIN_FLYPY));
 
     g_enrollSettingScheme = fail_context_setting;
     s_fail_accessor_enrollment = true;
@@ -462,7 +493,119 @@ static void test_shuangpin(void) {
     int learn_types[] = {16, 16};
     check("learn a distinctive shuangpin phrase",
           hmm_user_dict_learn(learn_tokens, learn_types, 2, "侧试", true));
-    check("restore full pinyin", hmm_engine_set_pinyin_scheme(HMM_PINYIN_FULL));
+
+    // Shuangpin readings reach the long phrase copy as Shuangpin codes.
+    const char *phrase = "请苍天鉴忠奸";
+    const char *flypy[] = {"qk", "ch", "tm", "jm", "vs", "jm"};
+    const char *full[] = {"qing", "cang", "tian", "jian", "zhong", "jian"};
+    int phrase_types[] = {16, 16, 16, 16, 16, 16};
+    for (int i = 0; i < 3; i++)
+        hmm_user_dict_learn(flypy, phrase_types, 6, phrase, true);
+    count = get_candidates_bulk("qkchtmjmvsjm", cands, 50);
+    check("long shuangpin phrase leads the context decoder",
+          count > 0 && strcmp(cands[0], phrase) == 0);
+    free_cands(cands, count);
+    for (int i = 0; i < 3; i++)
+        hmm_user_dict_unlearn(flypy, phrase_types, 6, phrase);
+    count = get_candidates_bulk("qkchtmjmvsjm", cands, 50);
+    check("unlearning a long shuangpin phrase removes its copy",
+          !has_candidate(cands, count, phrase));
+    free_cands(cands, count);
+    for (int i = 0; i < 3; i++)
+        hmm_user_dict_learn(flypy, phrase_types, 6, phrase, true);
+
+    // A save with shortcut tokens configured rebuilds the full copy. The
+    // export settings enrollment fails once here; that must not block the
+    // change, and the next export retries it.
+    g_enrollSettingScheme = fail_context_setting;
+    s_fail_export_enrollment = true;
+    check("enable shortcuts with a long phrase learned",
+          hmm_engine_set_shortcuts_enabled(true));
+    g_enrollSettingScheme = s_real_enroll_setting;
+    check("failed export settings enrollment was exercised",
+          !s_fail_export_enrollment);
+    HmmUserDictEntry *entries = NULL;
+    int exported = hmm_user_dict_export_entries(&entries);
+    bool listed = false;
+    for (int i = 0; i < exported; i++) {
+        if (strcmp(entries[i].value, phrase) != 0 ||
+            entries[i].token_count != 6) continue;
+        listed = true;
+        for (int k = 0; k < 6; k++)
+            listed = listed && strcmp(entries[i].tokens[k], flypy[k]) == 0;
+    }
+    hmm_user_dict_free_entries(entries, exported);
+    check("export retries its settings and lists a shuangpin phrase", listed);
+    check("save with shortcuts enabled", hmm_user_dict_persist());
+    count = get_candidates_bulk("qkchtmjmvsjm", cands, 50);
+    check("save with shortcuts enabled keeps the long phrase copy",
+          count > 0 && strcmp(cands[0], phrase) == 0);
+    free_cands(cands, count);
+    check("disable shortcuts again", hmm_engine_set_shortcuts_enabled(false));
+
+    // A crash refreshing the copy's accessor during a successful settings
+    // change disables the copy, and the change rebuilds it.
+    g_refreshData = fail_settings_refresh;
+    s_refresh_successes_remaining = 1;
+    s_refresh_failures_remaining = 1;
+    s_refresh_calls = 0;
+    bool switched_back = hmm_engine_set_pinyin_scheme(HMM_PINYIN_FULL);
+    g_refreshData = s_real_refresh_data;
+    check("restore full pinyin despite a long phrase accessor crash",
+          switched_back && s_refresh_calls == 2 &&
+          hmm_user_dict_pinyin_settings_valid());
+    count = get_candidates_bulk("qingcangtianjianzhongjian", cands, 50);
+    check("long shuangpin phrase follows a switch to full pinyin",
+          count > 0 && strcmp(cands[0], phrase) == 0);
+    free_cands(cands, count);
+
+    // A failed scheme change whose rollback crashes refreshing the copy
+    // keeps input valid but leaves the copy disabled; the next decoder
+    // reset rebuilds it.
+    g_refreshData = fail_settings_refresh;
+    s_refresh_fail_bits = 0x5;  // new settings, then the copy's rollback
+    s_refresh_calls = 0;
+    switched = hmm_engine_set_pinyin_scheme(HMM_PINYIN_SHUANGPIN_FLYPY);
+    g_refreshData = s_real_refresh_data;
+    s_refresh_fail_bits = 0;
+    check("rollback crash in the long phrase accessor keeps input valid",
+          !switched && s_refresh_calls == 3 &&
+          hmm_user_dict_pinyin_settings_valid() &&
+          hmm_engine_get_pinyin_scheme() == HMM_PINYIN_FULL);
+    count = get_candidates_bulk("qingcangtianjianzhongjian", cands, 50);
+    check("disabled long phrase copy recovers on the next reset",
+          count > 0 && strcmp(cands[0], phrase) == 0);
+    free_cands(cands, count);
+
+    // A crash emptying the copy for its rebuild disables it again without
+    // blocking input, and a later reset retries.
+    g_refreshData = fail_settings_refresh;
+    s_refresh_fail_bits = 0x5;
+    s_refresh_calls = 0;
+    switched = hmm_engine_set_pinyin_scheme(HMM_PINYIN_SHUANGPIN_FLYPY);
+    g_refreshData = s_real_refresh_data;
+    s_refresh_fail_bits = 0;
+    HmmUserDictNatives *natives =
+        (HmmUserDictNatives *)hmm_get_user_dict_natives();
+    fn_RefreshData accessor_refresh = natives->refreshData;
+    natives->refreshData = fail_settings_refresh;
+    s_refresh_failures_remaining = 1;
+    count = get_candidates_bulk("qingcangtianjianzhongjian", cands, 50);
+    natives->refreshData = accessor_refresh;
+    check("failed long phrase rebuild keeps input working without the copy",
+          !switched && s_refresh_failures_remaining == 0 && count > 0 &&
+          strcmp(cands[0], phrase) != 0);
+    free_cands(cands, count);
+    count = get_candidates_bulk("qingcangtianjianzhongjian", cands, 50);
+    check("long phrase copy recovers after a failed rebuild",
+          count > 0 && strcmp(cands[0], phrase) == 0);
+    free_cands(cands, count);
+    for (int i = 0; i < 3; i++)
+        hmm_user_dict_unlearn(full, phrase_types, 6, phrase);
+    count = get_candidates_bulk("qingcangtianjianzhongjian", cands, 50);
+    check("full pinyin unlearning removes a phrase learned in shuangpin",
+          !has_candidate(cands, count, phrase));
+    free_cands(cands, count);
     count = get_candidates_bulk("nihao", cands, 50);
     check("full pinyin works after switching back",
           count > 0 && strcmp(cands[0], "你好") == 0);
@@ -1862,6 +2005,19 @@ static void test_user_dict_manage_entries(const char *executable,
         repeated = exported_count("测视") == 3;
     check("manage: repeated exports keep working", repeated);
 
+    // The shortcut letters in the Pinyin accessor's tokens make the native
+    // export return nothing; learned words must still be listed.
+    check("manage: enable shortcuts", hmm_engine_set_shortcuts_enabled(true));
+    check("manage: export lists learned words with shortcuts enabled",
+          exported_count("测视") == 3);
+    for (int i = 0; i < 2; ++i)
+        hmm_user_dict_learn(tokens, types, 2, "测视", true);
+    check("manage: export sees learning made with shortcuts enabled",
+          exported_count("测视") == 5);
+    for (int i = 0; i < 2; ++i)
+        hmm_user_dict_unlearn(tokens, types, 2, "测视");
+    check("manage: disable shortcuts", hmm_engine_set_shortcuts_enabled(false));
+
     HmmUserDictEntry phrase = pinyin ? *pinyin : (HmmUserDictEntry){0};
     check("manage: zero count is rejected",
           !hmm_user_dict_set_entry_count(&phrase, 0, phrase.full_match));
@@ -2021,6 +2177,164 @@ static void test_user_dict_manage_entries(const char *executable,
           english && hmm_user_dict_remove_entry(english) &&
           exported_count("qxz") == -1);
     hmm_user_dict_free_entries(entries, count);
+}
+
+// Long learned phrases reach the context decoder through their copy in
+// the long phrase dictionary, while short learned words stay out of it.
+static int long_phrase_position(const char *context, const char *pinyin,
+                                const char *text) {
+    char *cands[50] = {0};
+    set_editor_context(context);
+    int count = get_candidates_bulk(pinyin, cands, 50);
+    int position = find_candidate(cands, count, text);
+    free_cands(cands, count);
+    return position;
+}
+
+static void test_long_phrase_context_copy(const char *executable,
+                                          const char *so, const char *pack) {
+    printf("[test_long_phrase_context_copy]\n");
+    const char *pinyin = "qingcangtianjianzhongjian";
+    const char *phrase = "请苍天鉴忠奸";
+    const char *tokens[] = {"qing", "cang", "tian", "jian", "zhong", "jian"};
+    int types[] = {16, 16, 16, 16, 16, 16};
+    const char *short_tokens[] = {"bu", "shu"};
+    int short_types[] = {16, 16};
+
+    check("long phrase: absent before learning",
+          long_phrase_position("", pinyin, phrase) < 0);
+    for (int i = 0; i < 50; ++i)
+        hmm_user_dict_learn(short_tokens, short_types, 2, "部署", true);
+    for (int i = 0; i < 3; ++i)
+        hmm_user_dict_learn(tokens, types, 6, phrase, true);
+
+    check("long phrase: learned phrase leads the context decoder",
+          long_phrase_position("", pinyin, phrase) == 0);
+    check("long phrase: learned phrase leads after editor context",
+          long_phrase_position("他大喊：", pinyin, phrase) == 0);
+    check("long phrase: learned phrase joins a longer sentence",
+          long_phrase_position("", "woyaoqingcangtianjianzhongjian",
+                               "我要请苍天鉴忠奸") == 0);
+    check("long phrase: learned short word does not override context",
+          long_phrase_position("我对这里很", "bushu", "不熟") == 0);
+    check("long phrase: learned short word does not override a sentence",
+          long_phrase_position("", "woduizhelihenbushu",
+                               "我对这里很不熟") == 0);
+    check("long phrase: standalone short word keeps its learned rank",
+          long_phrase_position("", "bushu", "部署") == 0);
+
+    char *cands[50] = {0};
+    set_editor_context("");
+    int count = get_candidates_bulk(pinyin, cands, 50);
+    int position = find_candidate(cands, count, phrase);
+    free_cands(cands, count);
+    check("long phrase: copied phrase is removable",
+          position >= 0 && hmm_user_dict_is_candidate_removable(position));
+
+    check("long phrase: persist learned phrase", hmm_user_dict_persist());
+    check("long phrase: copy rebuilt by a save still leads",
+          long_phrase_position("", pinyin, phrase) == 0 &&
+          long_phrase_position("他大喊：", pinyin, phrase) == 0);
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(executable, executable, "--verify-user-dict-context", so, pack,
+              "tests/test_user_data", "", pinyin, phrase, "0", NULL);
+        _exit(127);
+    }
+    int status = 0;
+    check("long phrase: fresh process rebuilds the copy",
+          pid > 0 && waitpid(pid, &status, 0) == pid &&
+          WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    for (int i = 0; i < 3; ++i)
+        hmm_user_dict_unlearn(tokens, types, 6, phrase);
+    check("long phrase: unlearning removes the copy",
+          long_phrase_position("", pinyin, phrase) < 0);
+
+    for (int i = 0; i < 3; ++i)
+        hmm_user_dict_learn(tokens, types, 6, phrase, true);
+    set_editor_context("");
+    count = get_candidates_bulk(pinyin, cands, 50);
+    position = find_candidate(cands, count, phrase);
+    free_cands(cands, count);
+    check("long phrase: candidate removal succeeds",
+          position >= 0 && hmm_user_dict_remove_candidate(position));
+    check("long phrase: candidate removal removes the copy",
+          long_phrase_position("", pinyin, phrase) < 0);
+    for (int i = 0; i < 3; ++i)
+        hmm_user_dict_learn(tokens, types, 6, phrase, true);
+    check("long phrase: relearning after removal restores the copy",
+          long_phrase_position("", pinyin, phrase) == 0);
+
+    char *token_copies[6];
+    for (int i = 0; i < 6; ++i) token_copies[i] = (char *)tokens[i];
+    HmmUserDictEntry entry = {
+        .dictionary = HMM_USER_DICT_PINYIN, .value = (char *)phrase,
+        .tokens = token_copies, .languages = types, .token_count = 6,
+        .count = 0, .full_match = true,
+    };
+    check("long phrase: setting a count adds the copy",
+          hmm_user_dict_set_entry_count(&entry, 5, true) &&
+          long_phrase_position("", pinyin, phrase) == 0);
+    entry.count = 5;
+    check("long phrase: removing the entry removes the copy",
+          hmm_user_dict_remove_entry(&entry) &&
+          long_phrase_position("", pinyin, phrase) < 0);
+
+    check("long phrase: setting a count again adds the copy",
+          hmm_user_dict_set_entry_count(&entry, 5, true) &&
+          long_phrase_position("", pinyin, phrase) == 0);
+
+    // The copy starts at three syllables. Editor context sends even short
+    // input to the context decoder, so a two-syllable word learned there
+    // stays out of it, while it still leads the personalized decoder.
+    const char *three[] = {"liu", "de", "hua"};
+    const char *two[] = {"ran", "xu"};
+    int three_before = long_phrase_position("我喜欢", "liudehua", "柳得花");
+    for (int i = 0; i < 20; ++i) {
+        hmm_user_dict_learn(three, types, 3, "柳得花", true);
+        hmm_user_dict_learn(two, types, 2, "冉旭", true);
+    }
+    int three_position = long_phrase_position("我喜欢", "liudehua", "柳得花");
+    int two_position = long_phrase_position("我喜欢", "ranxu", "冉旭");
+    printf("    with context: 柳得花 %d -> %d, 冉旭 at %d\n",
+           three_before, three_position, two_position);
+    check("long phrase: three syllables surface after editor context",
+          three_before < 0 && three_position >= 0 && three_position <= 1);
+    check("long phrase: two syllables are not copied",
+          two_position != 0);
+    check("long phrase: two syllables lead the personalized decoder",
+          long_phrase_position("", "ranxu", "冉旭") == 0);
+    for (int i = 0; i < 20; ++i) {
+        hmm_user_dict_unlearn(three, types, 3, "柳得花");
+        hmm_user_dict_unlearn(two, types, 2, "冉旭");
+    }
+    check("long phrase: unlearning three syllables removes the copy",
+          long_phrase_position("我喜欢", "liudehua", "柳得花") < 0);
+
+    // Partial-match learning keeps its own record in both dictionaries.
+    const char *partial[] = {"gu", "yue", "qing", "feng"};
+    const char *partial_pinyin = "guyueqingfeng";
+    const char *partial_text = "孤月清风";
+    int partial_before =
+        long_phrase_position("", partial_pinyin, partial_text);
+    for (int i = 0; i < 30; ++i)
+        hmm_user_dict_learn(partial, types, 4, partial_text, false);
+    int partial_learned =
+        long_phrase_position("", partial_pinyin, partial_text);
+    printf("    partial match: before %d, learned %d\n",
+           partial_before, partial_learned);
+    check("long phrase: partial-match learning reaches the copy",
+          partial_learned == 0 && partial_before != 0);
+    for (int i = 0; i < 30; ++i)
+        hmm_user_dict_unlearn(partial, types, 4, partial_text);
+    check("long phrase: partial-match unlearning removes the copy",
+          long_phrase_position("", partial_pinyin, partial_text) ==
+              partial_before);
+
+    check("long phrase: clearing succeeds", hmm_user_dict_clear());
+    check("long phrase: clearing removes the copy",
+          long_phrase_position("", pinyin, phrase) < 0);
 }
 
 static void test_user_dict_clear(void) {
@@ -2597,6 +2911,7 @@ int main(int argc, char **argv) {
     test_user_dict_learn_phrase();
     test_user_dict_remove_candidate(argv[0], so, pack);
     test_user_dict_manage_entries(argv[0], so, pack);
+    test_long_phrase_context_copy(argv[0], so, pack);
     test_user_dict_clear();
 
     // Persist/reload test — destroys and reinits engine

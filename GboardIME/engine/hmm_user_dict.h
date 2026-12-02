@@ -126,6 +126,9 @@ bool hmm_user_dict_pinyin_settings_valid(void);
 void hmm_user_dict_refresh_decoder_if_needed(void);
 // True while a persisted snapshot awaits the next decoder reset.
 bool hmm_user_dict_decoder_refresh_pending(void);
+// Recreates the long phrase copy the context decoder reads if a failed
+// refresh disabled it. Called on decoder reset before settings refresh.
+void hmm_user_dict_restore_long_phrases_if_needed(void);
 
 // ── Shortcuts dictionary ───────────────────────────────────────────────────
 

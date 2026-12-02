@@ -356,17 +356,27 @@ static uint8_t *add_english_mixed_input_to_setting(const uint8_t *orig,
 }
 
 // Replicates AbstractHmmEngineFactory.n(): add each enabled mutable
-// dictionary to both DictionaryConfig messages in the main setting scheme.
-// Raw entry values are hbd.r[type] - 1 and hbd.s[type] - 1. The context
-// decoder omits the learned dictionary but keeps user-defined shortcuts.
+// dictionary to both DictionaryConfig messages in the main setting scheme,
+// in Gboard's type order. Raw entry values are hbd.r[type] - 1 and
+// hbd.s[type] - 1. The context decoder omits the learned dictionary, so
+// heavily learned short words cannot outrank context; instead it reads
+// the long learned phrases copied into the new-words dictionary.
 static uint8_t *add_user_dictionary_to_setting(const uint8_t *orig,
                                                 size_t orig_len,
                                                 bool user_dict,
+                                                bool long_phrases,
                                                 bool shortcuts,
                                                 size_t *out_len) {
     uint8_t entries[256];
-    size_t entries_len = user_dict
-        ? pb_write_dictionary_entry(entries, 2, "user_dict_3_3", 2) : 0;
+    size_t entries_len = 0;
+    if (long_phrases) {
+        entries_len += pb_write_dictionary_entry(
+            entries + entries_len, 3, HMM_LONG_PHRASE_DICT, 1);
+    }
+    if (user_dict) {
+        entries_len += pb_write_dictionary_entry(
+            entries + entries_len, 2, "user_dict_3_3", 2);
+    }
     if (shortcuts) {
         entries_len += pb_write_dictionary_entry(
             entries + entries_len, 3, "shortcuts_dict_3_3", 4);
@@ -377,7 +387,8 @@ static uint8_t *add_user_dictionary_to_setting(const uint8_t *orig,
     };
     uint8_t *out = append_to_setting_fields(orig, orig_len, appends, 2, out_len);
     if (out) {
-        LOGERR("Added%s%s to setting dictionary configs",
+        LOGERR("Added%s%s%s to setting dictionary configs",
+               long_phrases ? " " HMM_LONG_PHRASE_DICT : "",
                user_dict ? " user_dict_3_3" : "",
                shortcuts ? " shortcuts_dict_3_3" : "");
     }
@@ -721,8 +732,8 @@ static uint8_t *configure_pinyin_tokens(const uint8_t *original, size_t length,
         original, length, &replacement, 1, out_length);
 }
 
-static uint8_t *read_setting(const char *pack_dir, const char *filename,
-                             size_t *out_length) {
+uint8_t *hmm_read_setting(const char *pack_dir, const char *filename,
+                          size_t *out_length) {
     char path[4096];
     snprintf(path, sizeof(path), "%s/%s", pack_dir, filename);
     FILE *file = fopen(path, "rb");
@@ -745,20 +756,33 @@ static uint8_t *read_setting(const char *pack_dir, const char *filename,
     return original;
 }
 
-bool hmm_enroll_pinyin_accessor_settings(const char *pack_dir,
-                                         HmmPinyinScheme scheme,
-                                         bool shortcuts) {
+static bool enroll_pinyin_accessor(const char *pack_dir,
+                                   HmmPinyinScheme scheme, bool shortcuts,
+                                   const char *identifier) {
     size_t length = 0, configured_length = 0;
-    uint8_t *original = read_setting(
+    uint8_t *original = hmm_read_setting(
         pack_dir, "pinyin_mutable_dictionary_accessor_setting_scheme", &length);
     if (!original) return false;
     uint8_t *configured = configure_pinyin_tokens(
         original, length, pack_dir, scheme, shortcuts, &configured_length);
     free(original);
     bool ok = configured && enroll_decoder_setting(
-        configured, configured_length, "user_dictionary_accessor_for_ime");
+        configured, configured_length, identifier);
     free(configured);
     return ok;
+}
+
+bool hmm_enroll_pinyin_export_accessor_settings(const char *pack_dir,
+                                                HmmPinyinScheme scheme) {
+    return enroll_pinyin_accessor(pack_dir, scheme, false,
+                                  HMM_PINYIN_EXPORT_ACCESSOR);
+}
+
+bool hmm_enroll_pinyin_accessor_settings(const char *pack_dir,
+                                         HmmPinyinScheme scheme,
+                                         bool shortcuts) {
+    return enroll_pinyin_accessor(pack_dir, scheme, shortcuts,
+                                  "user_dictionary_accessor_for_ime");
 }
 
 bool hmm_enroll_decoder_settings(const char *pack_dir, uint32_t fuzzy_groups,
@@ -772,7 +796,7 @@ bool hmm_enroll_decoder_settings(const char *pack_dir, uint32_t fuzzy_groups,
         return false;
     }
     size_t length = 0, configured_length = 0;
-    uint8_t *original = read_setting(pack_dir, "pinyin_qwerty_setting_scheme", &length);
+    uint8_t *original = hmm_read_setting(pack_dir, "pinyin_qwerty_setting_scheme", &length);
     if (!original) return false;
     uint8_t *configured = configure_pinyin_tokens(
         original, length, pack_dir, scheme, shortcuts, &configured_length);
@@ -837,15 +861,11 @@ bool hmm_enroll_decoder_settings(const char *pack_dir, uint32_t fuzzy_groups,
         }
     }
 
-    size_t personalized_length = 0;
+    size_t personalized_length = 0, context_length = 0;
     uint8_t *personalized = add_user_dictionary_to_setting(
-        base, base_length, true, shortcuts, &personalized_length);
-    size_t context_length = base_length;
-    uint8_t *context = base;
-    if (shortcuts) {
-        context = add_user_dictionary_to_setting(
-            base, base_length, false, true, &context_length);
-    }
+        base, base_length, true, false, shortcuts, &personalized_length);
+    uint8_t *context = add_user_dictionary_to_setting(
+        base, base_length, false, true, shortcuts, &context_length);
     bool ok = personalized && context &&
         enroll_decoder_setting(personalized, personalized_length,
                                "zh-t-i0-pinyin-x-f0-delight") &&
@@ -854,7 +874,7 @@ bool hmm_enroll_decoder_settings(const char *pack_dir, uint32_t fuzzy_groups,
         enroll_decoder_setting(context, context_length,
                                "zh-t-i0-pinyin-x-f0-delight-context");
     free(personalized);
-    if (context != base) free(context);
+    free(context);
     free(base);
     if (!ok) LOGERR("Decoder setting enrollment failed (fuzzy mask=%u)", fuzzy_groups);
     return ok;
@@ -872,7 +892,7 @@ bool hmm_enroll_all(const char *pack_dir) {
     // 2. Enroll empty mutable dictionaries (replicates MutableDictEnroller / kzw)
     if (g_enrollEmptyMutableDict && g_dm) {
         const struct { const char *name; int type; int capacity; } mut_dicts[] = {
-            {"system_optional_dict_3_3", 24, 0},
+            {HMM_LONG_PHRASE_DICT, 24, 0},
             {"contacts_dict_3_3", 24, 0},
             {"user_dict_3_3", 23, 0},
             {"shortcuts_dict_3_3", 24, 4},
