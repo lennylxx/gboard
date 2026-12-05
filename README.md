@@ -75,6 +75,14 @@ that powers Gboard on Android.
 - **Native macOS UI**: built on InputMethodKit with a non-activating `NSPanel`.
   On macOS 26 and later the candidate window uses Liquid Glass; earlier versions
   fall back to a frosted-glass panel.
+- **Secure Keyboard Entry**: when installed with `./build.sh install --system`
+  under `/Library/Input Methods`, macOS keeps Gboard available while
+  Terminal's Secure Keyboard Entry (or a similar app-wide secure input mode) is
+  on. In password fields Gboard passes keys through unchanged. Password
+  prompts inside a terminal (such as `sudo` or `ssh`) cannot be detected, so
+  switch to English before typing a password there. While secure input is on,
+  switching apps or input sources mid-composition discards the pinyin instead
+  of committing it.
 
 ## Requirements
 
@@ -321,7 +329,9 @@ Implementation details:
 ```
 build       Build the app (default)
 install     Build, install to ~/Library/Input Methods, and sign
-uninstall   Remove from ~/Library/Input Methods
+  --system  Install to /Library/Input Methods instead (sudo); required for
+            Secure Keyboard Entry
+uninstall   Remove from both install locations
 clean       Remove build artifacts
 ```
 

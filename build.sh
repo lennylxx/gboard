@@ -7,14 +7,20 @@ cd "$(cd "$(dirname "$0")" && pwd)"
 XCODE_DIR="GboardIME"
 BUILD_DIR="$XCODE_DIR/build/release"
 APP_NAME="GboardIME.app"
-INSTALL_DIR="$HOME/Library/Input Methods"
+USER_INSTALL_DIR="$HOME/Library/Input Methods"
+# Only input methods under /Library/Input Methods join the system's secure
+# keyboard input source list, so Gboard stays usable while Secure Keyboard
+# Entry or another secure input session is active.
+SYSTEM_INSTALL_DIR="/Library/Input Methods"
 ENTITLEMENTS="$XCODE_DIR/GboardIME.entitlements"
 
 usage() {
-    echo "Usage: $0 [build|install|uninstall|clean]"
+    echo "Usage: $0 [build|install [--system]|uninstall|clean]"
     echo "  build     Build the app (default)"
     echo "  install   Build, install to ~/Library/Input Methods, and sign"
-    echo "  uninstall Remove from ~/Library/Input Methods"
+    echo "            --system: install to /Library/Input Methods (sudo) to"
+    echo "            support Secure Keyboard Entry"
+    echo "  uninstall Remove from both install locations"
     echo "  clean     Remove build artifacts"
 }
 
@@ -85,18 +91,41 @@ do_build() {
 }
 
 do_install() {
+    local install_dir="$USER_INSTALL_DIR" other_dir="$SYSTEM_INSTALL_DIR"
+    local sudo="" other_sudo="sudo"
+    case "${1:-}" in
+        "") ;;
+        --system)
+            install_dir="$SYSTEM_INSTALL_DIR" other_dir="$USER_INSTALL_DIR"
+            sudo="sudo" other_sudo=""
+            ;;
+        *) echo "Unknown install option: $1"; usage; exit 1 ;;
+    esac
+
+    # Ask for the password before touching the existing install.
+    if [ -n "$sudo" ] || { [ -n "$other_sudo" ] && [ -e "$other_dir/$APP_NAME" ]; }; then
+        sudo -v
+    fi
+
     do_build
-
-    echo "Installing to $INSTALL_DIR..."
-    killall GboardIME 2>/dev/null || true
-    sleep 2
-
-    rm -rf "$INSTALL_DIR/$APP_NAME"
-    cp -R "$BUILD_DIR/$APP_NAME" "$INSTALL_DIR/$APP_NAME"
 
     codesign --force --deep --sign - \
         --entitlements "$ENTITLEMENTS" \
-        "$INSTALL_DIR/$APP_NAME"
+        "$BUILD_DIR/$APP_NAME"
+
+    echo "Installing to $install_dir..."
+    killall GboardIME 2>/dev/null || true
+    sleep 2
+
+    $sudo mkdir -p "$install_dir"
+    $sudo rm -rf "$install_dir/$APP_NAME"
+    $sudo cp -R "$BUILD_DIR/$APP_NAME" "$install_dir/$APP_NAME"
+
+    # Remove the copy in the other location so only one bundle registers
+    # this ID.
+    if [ -e "$other_dir/$APP_NAME" ]; then
+        $other_sudo rm -rf "$other_dir/$APP_NAME"
+    fi
 
     echo "Installed and signed."
     echo ""
@@ -108,7 +137,10 @@ do_install() {
 
 do_uninstall() {
     killall GboardIME 2>/dev/null || true
-    rm -rf "$INSTALL_DIR/$APP_NAME"
+    rm -rf "$USER_INSTALL_DIR/$APP_NAME"
+    if [ -e "$SYSTEM_INSTALL_DIR/$APP_NAME" ]; then
+        sudo rm -rf "$SYSTEM_INSTALL_DIR/$APP_NAME"
+    fi
     echo "Uninstalled."
 }
 
@@ -119,9 +151,13 @@ do_clean() {
     echo "Cleaned."
 }
 
+if [ $# -gt 2 ] || { [ $# -eq 2 ] && [ "$1" != install ]; }; then
+    echo "Unexpected arguments: $*"; usage; exit 1
+fi
+
 case "${1:-build}" in
     build)     do_build ;;
-    install)   do_install ;;
+    install)   do_install "${2:-}" ;;
     uninstall) do_uninstall ;;
     clean)     do_clean ;;
     -h|--help) usage ;;

@@ -43,6 +43,7 @@ GboardIME 是一款 macOS 中文输入法。它通过自定义的 ARM64 ELF 加�
 ### 界面
 
 - **原生 macOS 界面**：基于 InputMethodKit 和不抢占焦点的 `NSPanel`。macOS 26 及以上的候选窗口采用 Liquid Glass，更早的版本使用毛玻璃面板。
+- **安全键盘输入**：用 `./build.sh install --system` 安装到 `/Library/Input Methods` 后，终端开启“安全键盘输入”（或其他应用开启类似的全局安全输入）时，macOS 仍允许使用 Gboard。在密码框中，Gboard 会原样透传按键。终端内的密码提示（如 `sudo`、`ssh`）无法被识别，输入密码前请先切换到英文。安全输入开启期间，如果在组字过程中切换 App 或输入法，未确认的拼音会被丢弃，而不会提交。
 
 ## 环境要求
 
@@ -190,7 +191,8 @@ GboardIME 是一款 macOS 中文输入法。它通过自定义的 ARM64 ELF 加�
 ```
 build       构建应用（默认）
 install     构建并签名，然后安装到 ~/Library/Input Methods
-uninstall   从 ~/Library/Input Methods 中卸载
+  --system  改为安装到 /Library/Input Methods（需要 sudo），支持安全键盘输入时必须使用
+uninstall   从两个安装位置中卸载
 clean       清理构建产物
 ```
 

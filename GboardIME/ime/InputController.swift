@@ -1,5 +1,14 @@
+import Carbon
 import Cocoa
 import InputMethodKit
+
+/// The client-side text input property IMK exposes as TI application
+/// property 6 (`onlyAllowRomanInputSources`). It is true in password fields
+/// but, unlike property 3, not in a terminal with Secure Keyboard Entry on.
+@objc private protocol TIApplicationPropertyProvider {
+    @objc(getApplicationPropertyValue:)
+    optional func getApplicationPropertyValue(_ tag: UInt) -> Any?
+}
 
 // MARK: - InputController
 
@@ -76,6 +85,25 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         switchClient(to: sender)
+
+        // In a secure text field, pass keys through like Apple Pinyin does.
+        // Key ups and modifier changes reuse the last key down's answer.
+        if event.type == .keyDown {
+            inPasswordField = Self.clientIsPasswordField(sender)
+        }
+        if inPasswordField {
+            shiftTracker.cancelTracking()
+            session.forgetLearningUndo()
+            symbolPanel.dismiss()
+            // Unconfirmed pinyin must never end up in a password.
+            if session.isComposing {
+                session.cancel()
+            } else {
+                session.dismissPredictions()
+            }
+            contextTracker.invalidate()
+            return false
+        }
 
         // ── Shift toggle detection ───────────────────────────────────────
         if event.type == .flagsChanged {
@@ -258,6 +286,36 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
         return result != .passThrough
     }
 
+    /// Only input methods in the secure keyboard input source list receive
+    /// keys in password fields. Each query is a synchronous round trip to
+    /// the client, so it runs only while secure event input is enabled.
+    private static func clientIsPasswordField(
+        _ sender: Any?, requireSecureInput: Bool = true
+    ) -> Bool {
+        guard !requireSecureInput || IsSecureEventInputEnabled(),
+              let client = sender as AnyObject?,
+              let value = client.getApplicationPropertyValue?(6) as? NSNumber
+        else { return false }
+        return value.boolValue
+    }
+
+    /// Commits the raw pinyin, unless the field may have become a password
+    /// field. A page can turn a text field into one mid-composition; the
+    /// client then finishes the composition before the field reports it, so
+    /// the query skips the secure input prefilter. On deactivation the field
+    /// cannot report it yet at all, so any secure input discards the pinyin.
+    private func finishComposition(for sender: Any?, deactivating: Bool = false) {
+        guard session.isComposing else { return }
+        let secure = deactivating
+            ? IsSecureEventInputEnabled()
+            : Self.clientIsPasswordField(sender, requireSecureInput: false)
+        if secure {
+            session.cancel()
+        } else {
+            _ = session.commitRawPinyin()
+        }
+    }
+
     /// Drops composition and prediction state that belongs to another client
     /// so it can never be committed into the wrong document.
     private func switchClient(to sender: Any?) {
@@ -267,6 +325,7 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
             contextTracker.invalidate()
             windowAnchor = nil
             clientWindowLevel = nil
+            inPasswordField = false
         }
         currentClient = sender
     }
@@ -291,6 +350,9 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
     /// The client's window level, queried once per client because each
     /// query is a synchronous round trip to the client process.
     private var clientWindowLevel: Int?
+    /// Whether the client's focused field was a password field at the last
+    /// key down.
+    private var inPasswordField = false
     private var contextTracker = SessionContextTracker()
     private var clientTracker = SessionClientTracker()
 
@@ -561,7 +623,9 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
         session.forgetLearningUndo()
         symbolPanel.dismiss()
         session.dismissPredictions()
-        _ = session.commitRawPinyin()
+        finishComposition(for: sender)
+        // Focus may have moved to another field; the next key down re-checks.
+        inPasswordField = false
     }
 
     override func activateServer(_ sender: Any!) {
@@ -579,13 +643,14 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
         session.forgetLearningUndo()
         symbolPanel.dismiss()
         session.dismissPredictions()
-        _ = session.commitRawPinyin()
+        finishComposition(for: sender, deactivating: true)
         contextTracker.invalidate()
         candidateWindow?.close()
         candidateWindow = nil
         currentClient = nil
         windowAnchor = nil
         clientWindowLevel = nil
+        inPasswordField = false
         clientTracker.clear()
         super.deactivateServer(sender)
     }
