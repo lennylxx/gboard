@@ -179,6 +179,7 @@ final class Preferences: NSObject, ObservableObject {
         static let shuangpinKeyCorrection = "shuangpinKeyCorrectionEnabled"
         static let pinyinCorrection = "pinyinCorrectionEnabled"
         static let chaizi = "chaiziEnabled"
+        static let chinesePunctuation = "chinesePunctuationEnabled"
         static let isTraditional = "traditionalChineseEnabled"
         static let themeMode = "themeMode"
         static let windowOpacity = "candidateWindowOpacity"
@@ -236,6 +237,12 @@ final class Preferences: NSObject, ObservableObject {
     /// u-mode: `u` followed by the pinyin of a character's components.
     @Published var chaiziEnabled: Bool {
         didSet { save(chaiziEnabled, forKey: Key.chaizi) }
+    }
+
+    /// Full-width Chinese punctuation. When off, punctuation keys type ASCII
+    /// punctuation, inserted by the IME after committing any composition.
+    @Published var chinesePunctuationEnabled: Bool {
+        didSet { save(chinesePunctuationEnabled, forKey: Key.chinesePunctuation) }
     }
 
     @Published var shiftToggleEnabled: Bool {
@@ -435,12 +442,14 @@ final class Preferences: NSObject, ObservableObject {
             Key.shuangpinKeyCorrection: true,
             Key.pinyinCorrection: true,
             Key.chaizi: true,
+            Key.chinesePunctuation: true,
             Key.saveInterval: UserDictionarySaveInterval.fourHours.rawValue
         ])
         predictionsEnabled = defaults.bool(forKey: Key.predictions)
         contextEnabled = defaults.bool(forKey: Key.context)
         shuangpinKeyCorrectionEnabled = defaults.bool(forKey: Key.shuangpinKeyCorrection)
         chaiziEnabled = defaults.bool(forKey: Key.chaizi)
+        chinesePunctuationEnabled = defaults.bool(forKey: Key.chinesePunctuation)
         shiftToggleEnabled = defaults.bool(forKey: Key.shift)
         isTraditional = defaults.bool(forKey: Key.isTraditional)
         themeMode = ThemeMode(

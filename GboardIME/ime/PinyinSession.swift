@@ -668,6 +668,9 @@ class PinyinSession {
             updateMarkedText()
             return .handled
         }
+        guard preferences.chinesePunctuationEnabled else {
+            return commitAndInsert(String(ch))
+        }
         guard let punct = chinesePunctuation(for: ch) else { return .passThrough }
         finishComposition()
         // Text now follows the learned word, so Delete must not unlearn it.
@@ -721,6 +724,28 @@ class PinyinSession {
         lastLearning = nil
         dismissPredictions()
         return .commitAndPass
+    }
+
+    /// Commits the composition and then inserts `text` itself; a key passed
+    /// through after a commit would be swallowed by `handle`. Not composing,
+    /// the key passes through unchanged.
+    func commitAndInsert(_ text: String) -> KeyResult {
+        guard !composition.isEmpty else { return .passThrough }
+        finishComposition()
+        lastLearning = nil
+        dismissPredictions()
+        delegate?.sessionInsertText(text)
+        return .handled
+    }
+
+    /// Whether a key's text is a printable character the IME can insert,
+    /// rather than a control or AppKit function key (U+F700–U+F8FF).
+    static func isInsertableKeyText(_ text: String) -> Bool {
+        guard text.count == 1 else { return false }
+        return text.unicodeScalars.allSatisfy {
+            !CharacterSet.controlCharacters.contains($0) &&
+                !(0xF700...0xF8FF).contains($0.value)
+        }
     }
 
     // MARK: - Pinyin segmentation

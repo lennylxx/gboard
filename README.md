@@ -122,7 +122,7 @@ Pinyin.
 | Key | Action |
 |-----|--------|
 | `a-z` | Append to the Pinyin composition |
-| `;` | Append a Shuangpin key in Microsoft/Ziguang while composing; otherwise Chinese punctuation |
+| `;` | Append a Shuangpin key in Microsoft/Ziguang while composing; otherwise Chinese punctuation (ASCII when 中文标点 is off) |
 | `1-9` | Select the nth candidate or next-word prediction |
 | `-` | Show the previous candidate or prediction page |
 | `=` | Show the next candidate or prediction page |
@@ -130,8 +130,9 @@ Pinyin.
 | `←` / `→` | Move the candidate selection, crossing page boundaries |
 | `Backspace` | Delete the last Pinyin letter, or undo the last partial selection once nothing typed after it remains; right after a learned commit (without modifiers), also undo that learning |
 | `Shift+Backspace` | While composing, remove the highlighted learned candidate from the user dictionary |
-| `'` | Insert a Pinyin separator while composing (such as `xi'an`); otherwise Chinese quotation marks |
-| Other punctuation | Commit the highlighted candidates, then insert the Chinese form (such as `,` → `，` and `\` → `、`) |
+| `'` | Insert a Pinyin separator while composing (such as `xi'an`); otherwise Chinese quotation marks (ASCII when 中文标点 is off) |
+| Other punctuation | Commit the highlighted candidates, then insert the Chinese form (such as `,` → `，` and `\` → `、`), or the ASCII form when 中文标点 is off |
+| Other printable keys | While composing (such as `0`, `/`, `@`, or Shift+letter), commit the highlighted candidates, then insert the key |
 | `Escape` | Cancel the composition or dismiss predictions |
 | `Return` | Commit the raw Pinyin (after any partially selected text) |
 | `Shift` | Switch between Chinese and English (when 单击 Shift 切换中英文 is on); commit an active composition as raw Pinyin |
@@ -169,6 +170,9 @@ candidate window, to open the settings window. Changes are saved automatically.
   Pinyin strip shows the raw scheme keys. A change takes effect after the
   current composition ends and preserves partial selections and learning.
   Microsoft and Ziguang accept `;` while composing.
+- **Chinese punctuation** (中文标点, on by default): type full-width Chinese
+  punctuation in Chinese mode. When off, punctuation keys type ASCII
+  punctuation; an active composition is committed first.
 - **Shift toggle** (单击 Shift 切换中英文, on by default): pressing Shift
   switches between Chinese and English. English mode is temporary: switching
   back to Gboard, or moving to another app or text field, returns to Chinese.

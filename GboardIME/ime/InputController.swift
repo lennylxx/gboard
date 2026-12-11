@@ -84,6 +84,7 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
     // ── Key handling ───────────────────────────────────────────────────────
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        flushPendingInsertion()
         switchClient(to: sender)
 
         // In a secure text field, pass keys through like Apple Pinyin does.
@@ -123,6 +124,15 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
         }
 
         guard event.type == .keyDown else { return false }
+        insertion.isHandlingKeyDown = true
+        defer {
+            insertion.isHandlingKeyDown = false
+            if insertion.pending != nil {
+                DispatchQueue.main.async { [weak self] in
+                    self?.flushPendingInsertion()
+                }
+            }
+        }
         imeLog("handle: keyCode=\(event.keyCode) chars='\(event.characters ?? "")' composition='\(session.composition)' chinese=\(chineseMode)")
 
         shiftTracker.handleKeyDown(keyCode: event.keyCode, modifierFlags: event.modifierFlags)
@@ -260,6 +270,12 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
                     PinyinSession.isPunctuation(ch) {
                 result = session.handlePunctuation(ch)
             }
+            // Shifted printable keys while composing: commit, then insert
+            else if session.isComposing,
+                    flags == .shift || flags == [.shift, .capsLock],
+                    PinyinSession.isInsertableKeyText(chars) {
+                result = session.commitAndInsert(chars)
+            }
             // Ignore modifier-only combos
             else if !(flags.isEmpty || flags == .capsLock) {
                 contextTracker.invalidate()
@@ -271,9 +287,11 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
                     scalar.value >= 97 && scalar.value <= 122 {
                 result = session.appendLetter(chars)
             }
-            // Non-letter while composing — commit first then pass through
+            // Non-letter while composing: commit, then insert a printable key
             else if session.isComposing {
-                result = session.commitAndPassThrough()
+                result = PinyinSession.isInsertableKeyText(chars)
+                    ? session.commitAndInsert(chars)
+                    : session.commitAndPassThrough()
             } else {
                 contextTracker.invalidate()
                 return false
@@ -326,6 +344,7 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
             windowAnchor = nil
             clientWindowLevel = nil
             inPasswordField = false
+            insertion.clientChanged()
         }
         currentClient = sender
     }
@@ -355,6 +374,7 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
     private var inPasswordField = false
     private var contextTracker = SessionContextTracker()
     private var clientTracker = SessionClientTracker()
+    private var insertion = DeferredTextInsertion<AnyObject>()
 
     func sessionContextBeforeInput() -> String {
         guard Preferences.shared.contextEnabled else { return "" }
@@ -394,14 +414,37 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
         return context
     }
 
+    /// Single characters typed by a key down are marked first; see
+    /// `DeferredTextInsertion`.
     func sessionInsertText(_ text: String) {
-        if let client = currentClient as? IMKTextInput {
-            client.insertText(text,
-                              replacementRange: NSRange(location: NSNotFound, length: 0))
-            if Preferences.shared.contextEnabled {
-                contextTracker.recordInsertedText(text)
-                updateNativeInputContext(from: client)
-            }
+        guard let client = currentClient as? IMKTextInput else { return }
+        for step in insertion.insert(text, into: client as AnyObject) {
+            perform(step)
+        }
+    }
+
+    private func flushPendingInsertion() {
+        if let step = insertion.flush() {
+            perform(step)
+        }
+    }
+
+    private func perform(_ step: DeferredTextInsertion<AnyObject>.Step) {
+        guard let client = step.client as? IMKTextInput else { return }
+        let replacement = NSRange(location: NSNotFound, length: 0)
+        switch step.kind {
+        case .mark:
+            client.setMarkedText(step.text,
+                                 selectionRange: NSRange(location: step.text.utf16.count, length: 0),
+                                 replacementRange: replacement)
+        case .insert:
+            client.insertText(step.text, replacementRange: replacement)
+        }
+        // Context is reported once the text shows, marked or not, so the
+        // next predictions already see it; a flush reports nothing new.
+        if Preferences.shared.contextEnabled && !step.newText.isEmpty {
+            contextTracker.recordInsertedText(step.newText)
+            updateNativeInputContext(from: client)
         }
     }
 
@@ -439,11 +482,13 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
     }
 
     func sessionSetMarkedText(_ text: String, converted: String) {
+        flushPendingInsertion()
         guard let client = currentClient as? IMKTextInput else { return }
         let markedText = text == SymbolPanel.placeholder
             ? "\u{200B}"
             : Preferences.shared.pinyinDisplayMode.markedText(
                 for: text, converted: converted)
+        insertion.markedTextChanged(isEmpty: markedText.isEmpty)
         if markedText.isEmpty {
             client.setMarkedText("",
                                  selectionRange: NSRange(location: 0, length: 0),
@@ -617,6 +662,7 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
     }
 
     override func commitComposition(_ sender: Any!) {
+        flushPendingInsertion()
         switchClient(to: sender)
         // Clients send this on clicks and caret moves; a later Backspace no
         // longer follows the learned commit.
@@ -640,6 +686,7 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
     }
 
     override func deactivateServer(_ sender: Any!) {
+        flushPendingInsertion()
         session.forgetLearningUndo()
         symbolPanel.dismiss()
         session.dismissPredictions()
@@ -651,6 +698,7 @@ class GboardInputController: IMKInputController, PinyinSessionDelegate {
         windowAnchor = nil
         clientWindowLevel = nil
         inPasswordField = false
+        insertion.clientChanged()
         clientTracker.clear()
         super.deactivateServer(sender)
     }

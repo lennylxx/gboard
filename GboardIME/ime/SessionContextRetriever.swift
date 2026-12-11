@@ -194,3 +194,69 @@ struct SessionContextTracker {
         fallbackContext = ""
     }
 }
+
+/// Decides when inserted text is first shown as marked text. Chromium
+/// reports a key down whose only effect is inserting one UTF-16 unit, with
+/// no marked text before or after, as that plain key, so xterm.js (the VS
+/// Code terminal) types the key's own character, like an ASCII comma, and
+/// drops the inserted text. Marked text at the end of the key down makes
+/// Chromium report an IME key (keyCode 229) instead, so such text is marked
+/// and inserted once the key down returns.
+struct DeferredTextInsertion<Client: AnyObject> {
+    enum Kind { case mark, insert }
+
+    struct Step {
+        let kind: Kind
+        let text: String
+        let client: Client
+        /// The part of `text` not yet reported as typed context.
+        let newText: String
+    }
+
+    private(set) var pending: (text: String, client: Client)?
+    /// Whether the current client shows marked text this IME left there.
+    private(set) var clientHasMarkedText = false
+    var isHandlingKeyDown = false
+
+    mutating func insert(_ text: String, into client: Client) -> [Step] {
+        var steps: [Step] = []
+        if let pending {
+            self.pending = nil
+            if pending.client === client {
+                clientHasMarkedText = false
+                return [Step(kind: .insert, text: pending.text + text,
+                             client: client, newText: text)]
+            }
+            steps.append(Step(kind: .insert, text: pending.text,
+                              client: pending.client, newText: ""))
+            clientHasMarkedText = false
+        }
+        if isHandlingKeyDown && !clientHasMarkedText && text.utf16.count == 1 {
+            pending = (text, client)
+            clientHasMarkedText = true
+            steps.append(Step(kind: .mark, text: text, client: client, newText: text))
+        } else {
+            clientHasMarkedText = false
+            steps.append(Step(kind: .insert, text: text, client: client, newText: text))
+        }
+        return steps
+    }
+
+    /// Inserts the pending text, which was already reported as context.
+    mutating func flush() -> Step? {
+        guard let pending else { return nil }
+        self.pending = nil
+        clientHasMarkedText = false
+        return Step(kind: .insert, text: pending.text, client: pending.client, newText: "")
+    }
+
+    /// Records marked text set for the current client; flush first.
+    mutating func markedTextChanged(isEmpty: Bool) {
+        clientHasMarkedText = !isEmpty
+    }
+
+    /// Forgets the marked text state when the client changes.
+    mutating func clientChanged() {
+        clientHasMarkedText = false
+    }
+}

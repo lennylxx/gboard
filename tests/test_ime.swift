@@ -847,6 +847,107 @@ func testChinesePunctuation() {
     check("@ is passThrough", r == .passThrough)
 }
 
+func testChinesePunctuationPreference() {
+    print("[test_chinese_punctuation_preference]")
+    withTestPreferences { preferences, _ in
+        preferences.chinesePunctuationEnabled = false
+        let (s, d) = makeSession(preferences: preferences)
+
+        check("ASCII comma passes through", s.handlePunctuation(",") == .passThrough)
+        check("nothing inserted for ASCII comma", d.committedText.isEmpty)
+
+        for ch in "ni" { _ = s.appendLetter(String(ch)) }
+        let firstCandidate = s.candidates.first ?? ""
+        check("ASCII comma while composing is handled",
+              s.handlePunctuation(",") == .handled)
+        check("candidate is followed by ASCII comma",
+              d.committedText == firstCandidate + ",")
+        check("composition cleared before ASCII comma", !s.isComposing)
+        d.clear()
+
+        for ch in "xi" { _ = s.appendLetter(String(ch)) }
+        _ = s.handlePunctuation("'")
+        check("apostrophe still separates pinyin", s.isComposing && s.composition == "xi'")
+        s.cancel()
+
+        preferences.chinesePunctuationEnabled = true
+        _ = s.handlePunctuation(",")
+        check("re-enabled comma → ，", d.committedText == "，")
+    }
+}
+
+func testCommitAndInsert() {
+    print("[test_commit_and_insert]")
+    let (s, d) = makeSession()
+    check("not composing passes through", s.commitAndInsert("0") == .passThrough)
+    check("nothing inserted when not composing", d.committedText.isEmpty)
+
+    for ch in "ni" { _ = s.appendLetter(String(ch)) }
+    let firstCandidate = s.candidates.first ?? ""
+    check("key while composing is handled", s.commitAndInsert("0") == .handled)
+    check("candidate is followed by the key", d.committedText == firstCandidate + "0")
+    check("composition cleared", !s.isComposing)
+
+    check("printable key text is insertable", PinyinSession.isInsertableKeyText("`"))
+    check("tab is not insertable", !PinyinSession.isInsertableKeyText("\t"))
+    check("function key is not insertable",
+          !PinyinSession.isInsertableKeyText("\u{F728}"))
+    check("empty text is not insertable", !PinyinSession.isInsertableKeyText(""))
+}
+
+private final class FakeTextClient {}
+
+private func describe(_ steps: [DeferredTextInsertion<FakeTextClient>.Step],
+                      _ clients: [FakeTextClient]) -> [String] {
+    steps.map { step in
+        let index = clients.firstIndex { $0 === step.client } ?? -1
+        return "\(step.kind == .mark ? "mark" : "insert") \(step.text) " +
+            "c\(index) +\(step.newText)"
+    }
+}
+
+func testDeferredTextInsertion() {
+    print("[test_deferred_text_insertion]")
+    let a = FakeTextClient(), b = FakeTextClient()
+    let clients = [a, b]
+    var insertion = DeferredTextInsertion<FakeTextClient>()
+
+    check("outside a key down text is inserted",
+          describe(insertion.insert("，", into: a), clients) == ["insert ， c0 +，"])
+
+    insertion.isHandlingKeyDown = true
+    check("a single character in a key down is marked",
+          describe(insertion.insert("，", into: a), clients) == ["mark ， c0 +，"])
+    check("marked character stays pending", insertion.pending?.text == "，")
+    check("flush inserts without reporting context again",
+          insertion.flush().map { describe([$0], clients) } == ["insert ， c0 +"])
+    check("nothing left to flush", insertion.flush() == nil)
+
+    _ = insertion.insert("你", into: a)
+    check("a later insert in the same key down merges",
+          describe(insertion.insert(",", into: a), clients) == ["insert 你, c0 +,"])
+    check("merged insert leaves nothing pending", insertion.pending == nil)
+
+    _ = insertion.insert("的", into: a)
+    check("pending text for another client is inserted there first",
+          describe(insertion.insert("了", into: b), clients) ==
+            ["insert 的 c0 +", "mark 了 c1 +了"])
+    _ = insertion.flush()
+
+    check("multiple UTF-16 units are inserted",
+          describe(insertion.insert("😀", into: a), clients) == ["insert 😀 c0 +😀"])
+
+    insertion.markedTextChanged(isEmpty: false)
+    check("existing marked text inserts directly",
+          describe(insertion.insert("，", into: a), clients) == ["insert ， c0 +，"])
+    check("inserting clears the marked text state", !insertion.clientHasMarkedText)
+
+    insertion.markedTextChanged(isEmpty: false)
+    insertion.clientChanged()
+    check("a new client starts without marked text",
+          describe(insertion.insert("，", into: b), clients) == ["mark ， c1 +，"])
+}
+
 func testPunctuationWhileComposing() {
     print("[test_punctuation_while_composing]")
     let (s, d) = makeSession()
@@ -1922,6 +2023,9 @@ func testShortcutsIntegration(_ args: [String]) {
         testBruteForceInitials()
         testChinesePunctuation()
         testPunctuationWhileComposing()
+        testChinesePunctuationPreference()
+        testCommitAndInsert()
+        testDeferredTextInsertion()
         testVisualPinyinSegmentation()
         testCorrectionSpans()
 testCorrectedPinyinReading()

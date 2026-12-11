@@ -127,6 +127,9 @@ do_install() {
         $other_sudo rm -rf "$other_dir/$APP_NAME"
     fi
 
+    # The system may relaunch the old binary while the copy is in progress.
+    killall GboardIME 2>/dev/null || true
+
     echo "Installed and signed."
     echo ""
     echo "To activate:"

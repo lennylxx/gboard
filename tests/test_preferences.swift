@@ -16,7 +16,7 @@ func testPreferencesStorage() {
         check("preferences preserve enabled defaults",
               preferences.predictionsEnabled && preferences.contextEnabled &&
               preferences.shiftToggleEnabled && preferences.pinyinDisplayMode == .candidateWindow &&
-              preferences.learningEnabled)
+              preferences.learningEnabled && preferences.chinesePunctuationEnabled)
         check("preferences preserve page and correction defaults",
               preferences.candidatePageSize == .nine && preferences.correctionStyle == .edits &&
               preferences.correctionAlignment == .lcs)
@@ -40,13 +40,14 @@ func testPreferencesStorage() {
         preferences.learningEnabled = false
         preferences.userDictionarySaveInterval = .fifteenMinutes
         preferences.fuzzyPinyinGroups = [.lN, .anAng]
-        check("each preference change notifies synchronously", notifications == 10)
+        preferences.chinesePunctuationEnabled = false
+        check("each preference change notifies synchronously", notifications == 11)
 
         let restored = Preferences(defaults: defaults)
         check("disabled switches persist",
               !restored.predictionsEnabled && !restored.contextEnabled &&
               !restored.shiftToggleEnabled && restored.pinyinDisplayMode == .hidden &&
-              !restored.learningEnabled)
+              !restored.learningEnabled && !restored.chinesePunctuationEnabled)
         check("user dictionary interval persists",
               restored.userDictionarySaveInterval == .fifteenMinutes)
         check("fuzzy groups persist independently",
